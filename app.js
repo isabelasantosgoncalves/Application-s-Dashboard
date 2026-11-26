@@ -1725,6 +1725,9 @@ function vSettings() {
    OneDrive); every change is written there a moment later. The file handle lives
    in IndexedDB; after the browser restarts it may need one click to allow again. */
 const backup = { state: 'off', handle: null, last: null };
+// File permission calls can hang (seen with a backup file Chrome no longer answers for);
+// nothing that waits on them may block the app from opening
+const withTimeout = (p, ms, fallback) => Promise.race([p, new Promise(r => setTimeout(() => r(fallback), ms))]);
 async function initBackup() {
   navigator.storage?.persist?.().catch(() => {});
   if (!('showSaveFilePicker' in window)) { backup.state = 'unsupported'; return; }
@@ -1733,7 +1736,7 @@ async function initBackup() {
     if (!h) return;
     backup.handle = h;
     backup.last = await idb.get('backupLast');
-    backup.state = await h.queryPermission({ mode: 'readwrite' }) === 'granted' ? 'on' : 'paused';
+    backup.state = await withTimeout(h.queryPermission({ mode: 'readwrite' }), 3000, 'timeout') === 'granted' ? 'on' : 'paused';
   } catch { backup.state = 'off'; }
 }
 let backupT;
@@ -1744,7 +1747,8 @@ function queueBackup() {
 }
 async function writeBackup() {
   try {
-    const w = await backup.handle.createWritable();
+    const w = await withTimeout(backup.handle.createWritable(), 5000, null);
+    if (!w) throw new Error('timeout');
     await w.write(JSON.stringify(S, null, 2));
     await w.close();
     backup.last = Date.now(); idb.set('backupLast', backup.last);
@@ -1766,7 +1770,7 @@ async function initFolder() {
     const h = await idb.get('folder');
     if (!h) return;
     folder.handle = h;
-    if (await h.queryPermission({ mode: 'read' }) === 'granted') await listFolder();
+    if (await withTimeout(h.queryPermission({ mode: 'read' }), 3000, 'timeout') === 'granted') await listFolder();
     else folder.state = 'need-permission';
   } catch { folder.state = 'none'; }
 }
@@ -2143,13 +2147,17 @@ function render() {
 window.addEventListener('hashchange', () => { document.body.classList.remove('side-open'); closeModal(false); render(); });
 
 async function boot() {
-  await initBackup();
+  // Draw first; the backup file and the documents folder are checked afterwards
   if (!S) {
     $('#side').innerHTML = ''; $('#main').innerHTML = ''; $('#tabbar').innerHTML = ''; profileForm(true);
+    await initBackup();
     if (backup.handle) $('#wform .body')?.insertAdjacentHTML('afterbegin', `<div class="restore-box"><b>Encontramos um backup automático</b><span>${esc(backup.handle.name)} · ${backupWhen()}</span><button type="button" class="btn primary sm" data-a="backup-restore">Restaurar meus dados</button></div>`);
     return;
   }
   render();
+  await initBackup();
+  renderSide();
+  if (routeName() === 'settings') render();
   await initFolder();
   if (routeName() === 'docs') render();
 }
